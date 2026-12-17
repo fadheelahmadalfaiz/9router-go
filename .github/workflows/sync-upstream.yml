@@ -1,0 +1,193 @@
+name: Sync Upstream
+
+# Keeps this fork's `main` mirrored to its upstream, luqman-v1/9router-go.
+#
+# Strategy: full mirror. Every scheduled/manual run fetches upstream `main`;
+# if upstream moved forward, the fork's `main` is reset to upstream and a
+# single fork commit is layered on top holding only the fork-owned metadata
+# files listed in FORK_KEEP_FILES (this workflow, the GHCR image workflow, the
+# Pages workflow, and docs/FORK-SYNC.md). All product code, VERSION, tests and
+# upstream workflows come straight from upstream.
+#
+# The previous local dashboard patches are preserved on the backup branch
+# `backup/local-patches-2026-10-30`, not on `main`.
+#
+# Push uses SYNC_TOKEN (classic PAT with `repo` + `workflow`) because upstream
+# regularly edits .github/workflows/* and GITHUB_TOKEN cannot push workflow
+# file changes without the `workflows` permission.
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: luqman-v1/9router-go
+  UPSTREAM_BRANCH: main
+  BRANCH: main
+  # Fork-only files restored on top of upstream after every mirror reset.
+  FORK_KEEP_FILES: |
+    .github/workflows/sync-upstream.yml
+    .github/workflows/publish-image.yml
+    .github/workflows/pages.yml
+    docs/FORK-SYNC.md
+
+jobs:
+  sync:
+    name: Mirror upstream into fork
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          # Full history: the divergence report needs the real commit graph.
+          fetch-depth: 0
+          # checkout otherwise stores GITHUB_TOKEN in an extraheader that would
+          # override the SYNC_TOKEN URL set below.
+          persist-credentials: false
+
+      - name: Save fork-only files
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/fork-files"
+          mkdir -p "$RUNNER_TEMP/fork-files"
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            mkdir -p "$RUNNER_TEMP/fork-files/$(dirname "$f")"
+            cp -a "$f" "$RUNNER_TEMP/fork-files/$f"
+          done <<< "$FORK_KEEP_FILES"
+          echo "Saved fork-only files:"
+          echo "$FORK_KEEP_FILES"
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Add upstream remote
+        run: |
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${{ env.UPSTREAM_REPO }}.git"
+          git fetch --no-tags upstream "${{ env.UPSTREAM_BRANCH }}:refs/remotes/upstream/${{ env.UPSTREAM_BRANCH }}"
+
+      - name: Authorize push with a workflow-capable token
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::secret SYNC_TOKEN is not set. It must be a PAT with repo + workflow scope."
+            exit 1
+          fi
+          git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+          git remote set-url origin \
+            "https://x-access-token:${SYNC_TOKEN}@github.com/${{ github.repository }}.git"
+          WHO=$(git ls-remote --exit-code origin HEAD > /dev/null 2>&1 && echo ok || echo fail)
+          if [ "$WHO" != "ok" ]; then
+            echo "::error::cannot authenticate to origin with SYNC_TOKEN"
+            exit 1
+          fi
+          echo "origin authenticates with SYNC_TOKEN (workflow scope)"
+
+      - name: Mirror upstream
+        id: mirror
+        run: |
+          set -euo pipefail
+          OLD_SHA=$(git rev-parse HEAD)
+          OLD_VERSION=$(tr -d '[:space:]' < VERSION 2>/dev/null || echo unknown)
+          UP_SHA=$(git rev-parse "upstream/${{ env.UPSTREAM_BRANCH }}")
+          BEHIND=$(git rev-list --count "HEAD..upstream/${{ env.UPSTREAM_BRANCH }}")
+          AHEAD=$(git rev-list --count "upstream/${{ env.UPSTREAM_BRANCH }}..HEAD")
+          {
+            echo "old_sha=$OLD_SHA"
+            echo "up_sha=$UP_SHA"
+            echo "behind=$BEHIND"
+            echo "ahead=$AHEAD"
+            echo "old_version=$OLD_VERSION"
+            echo "changed=false"
+          } >> "$GITHUB_OUTPUT"
+          echo "Fork main: $OLD_SHA (VERSION $OLD_VERSION)"
+          echo "Upstream : $UP_SHA"
+          echo "Behind upstream by $BEHIND commit(s); fork-only commits ahead: $AHEAD"
+          if [ "$BEHIND" -eq 0 ]; then
+            echo "::notice::Fork is already up to date with ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }} (VERSION $OLD_VERSION)"
+            exit 0
+          fi
+
+          # Mirror upstream content exactly, then restore fork-owned files.
+          git reset --hard "upstream/${{ env.UPSTREAM_BRANCH }}"
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            mkdir -p "$(dirname "$f")"
+            cp -a "$RUNNER_TEMP/fork-files/$f" "$f"
+            git add -f "$f"
+          done <<< "$FORK_KEEP_FILES"
+
+          git commit -q -m "chore(sync): mirror upstream ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }} ($UP_SHA)"
+
+          NEW_SHA=$(git rev-parse HEAD)
+          NEW_VERSION=$(tr -d '[:space:]' < VERSION 2>/dev/null || echo unknown)
+          {
+            echo "changed=true"
+            echo "new_sha=$NEW_SHA"
+            echo "new_version=$NEW_VERSION"
+          } >> "$GITHUB_OUTPUT"
+          echo "Prepared mirror commit $NEW_SHA (VERSION $NEW_VERSION)"
+
+      - name: Push mirror to fork
+        if: steps.mirror.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          for ATTEMPT in 1 2 3; do
+            if git push --force-with-lease origin "HEAD:refs/heads/${{ env.BRANCH }}"; then
+              echo "Pushed mirror to origin/${{ env.BRANCH }} (attempt $ATTEMPT)"
+              exit 0
+            fi
+            echo "::warning::push rejected on attempt $ATTEMPT"
+            if [ "$ATTEMPT" -eq 3 ]; then
+              break
+            fi
+            sleep 5
+            # Refresh the lease so a concurrent push does not wedge the mirror.
+            git fetch origin "${{ env.BRANCH }}" || true
+          done
+          echo "::error::could not push mirror after 3 attempts"
+          exit 1
+
+      - name: Summary
+        if: always()
+        env:
+          BEHIND_OUT: ${{ steps.mirror.outputs.behind }}
+          AHEAD_OUT: ${{ steps.mirror.outputs.ahead }}
+          OLD_VER: ${{ steps.mirror.outputs.old_version }}
+          NEW_VER: ${{ steps.mirror.outputs.new_version }}
+          CHANGED_OUT: ${{ steps.mirror.outputs.changed }}
+          STATUS_OUT: ${{ job.status }}
+        run: |
+          {
+            echo "### Sync Upstream"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Upstream | ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }} |"
+            echo "| Branch | ${{ env.BRANCH }} |"
+            echo "| Behind before sync | ${BEHIND_OUT:-n/a} |"
+            echo "| Fork-only commits ahead | ${AHEAD_OUT:-n/a} |"
+            echo "| Version before | ${OLD_VER:-n/a} |"
+            echo "| Version after | ${NEW_VER:-${OLD_VER:-n/a}} |"
+            if [ "${STATUS_OUT:-}" != "success" ]; then
+              echo "| Result | Failed before mirroring ($STATUS_OUT) |"
+            elif [ "${CHANGED_OUT:-false}" = "true" ]; then
+              echo "| Result | Mirrored upstream and pushed to ${{ env.BRANCH }} |"
+            else
+              echo "| Result | Already up to date |"
+            fi
+            echo "| Run | ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

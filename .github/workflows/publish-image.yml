@@ -1,0 +1,181 @@
+name: Publish Image
+
+# Publishes a multi-arch image to GHCR so deployments can pull a prebuilt
+# artifact instead of rebuilding the Go binary + Svelte SPA on the target host.
+#
+# Tags are derived automatically from the VERSION file:
+#   stable      (e.g. 1.9.19)      -> latest, main, 1.9, 1.9.19, v1.9.19, sha-<short>
+#   pre-release (e.g. 1.9.20-exp.1) -> main, pre-release, exp, 1.9-exp, 1.9.20-exp.1,
+#                                      v1.9.20-exp.1, sha-<short>
+# `latest` only moves on stable builds; a pre-release never overwrites it.
+#
+# Only the default branch publishes. Feature branches build the multi-arch
+# image but push nothing, so a PR cannot overwrite a released tag.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the image (unset to build only, as a dry run)"
+        type: boolean
+        default: true
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # -------------------------------------------------------------------
+  # 0. Skip entirely for PRs from forks: they cannot write packages, and
+  #    a duplicate build wastes runner minutes.
+  # -------------------------------------------------------------------
+  publish:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Go toolchain version
+        id: goversion
+        run: echo "go-version=$(bash scripts/go-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version and image name
+        id: meta
+        run: |
+          # ghcr.io requires the lowercase owner/repo path.
+          IMAGE_LC=$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          VERSION=$(tr -d '[:space:]' < VERSION 2>/dev/null || echo "")
+          SHA_SHORT=$(echo "${{ github.sha }}" | cut -c1-7)
+          if [ -z "$VERSION" ]; then
+            echo "::error::VERSION file is empty or missing"
+            exit 1
+          fi
+
+          # Same rule as upstream's release workflow: a semver with a dash
+          # suffix (e.g. 1.9.19-exp.1, -rc.1) is a pre-release; plain semver is
+          # stable. This labels the image automatically, with no manual switch.
+          case "$VERSION" in
+            *-*)
+              CHANNEL="pre-release"
+              PRERELEASE="true"
+              CORE="${VERSION%%-*}"
+              MINOR="${CORE%.*}"
+              TAGS="main pre-release exp ${MINOR}-exp ${VERSION} v${VERSION} sha-${SHA_SHORT}"
+              ;;
+            *)
+              CHANNEL="stable"
+              PRERELEASE="false"
+              MINOR="${VERSION%.*}"
+              TAGS="latest main ${MINOR} ${VERSION} v${VERSION} sha-${SHA_SHORT}"
+              ;;
+          esac
+
+          {
+            echo "image=${REGISTRY}/${IMAGE_LC}"
+            echo "version=$VERSION"
+            echo "sha_short=$SHA_SHORT"
+            echo "channel=$CHANNEL"
+            echo "prerelease=$PRERELEASE"
+            echo "docker_tags<<EOF"
+            for t in $TAGS; do echo "type=raw,value=$t"; done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Image:   ${REGISTRY}/${IMAGE_LC}"
+          echo "Version: ${VERSION}"
+          echo "Channel: ${CHANNEL} (prerelease=${PRERELEASE})"
+          echo "Tags:    ${TAGS}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: dockermeta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.meta.outputs.image }}
+          tags: ${{ steps.meta.outputs.docker_tags }}
+          labels: |
+            org.opencontainers.image.title=9router-go
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            io.9router.channel=${{ steps.meta.outputs.channel }}
+            io.9router.prerelease=${{ steps.meta.outputs.prerelease }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+          tags: ${{ steps.dockermeta.outputs.tags }}
+          labels: ${{ steps.dockermeta.outputs.labels }}
+          build-args: |
+            GO_VERSION=${{ steps.goversion.outputs.go-version }}
+            VERSION=${{ steps.meta.outputs.version }}
+          # mode=max keeps the whole layer cache; the Go + Bun stages are the
+          # expensive part and reuse here is what makes the hourly sync cheap.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION_OUT: ${{ steps.meta.outputs.version }}
+          CHANNEL_OUT: ${{ steps.meta.outputs.channel }}
+          PRERELEASE_OUT: ${{ steps.meta.outputs.prerelease }}
+          DIGEST_OUT: ${{ steps.build.outputs.digest }}
+          TAGS_OUT: ${{ steps.dockermeta.outputs.tags }}
+        run: |
+          {
+            echo "### Publish Image"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Image | $IMAGE |"
+            echo "| Version | $VERSION_OUT |"
+            echo "| Channel | ${CHANNEL_OUT:-n/a} |"
+            echo "| Pre-release | ${PRERELEASE_OUT:-n/a} |"
+            echo "| SHA | ${{ github.sha }} |"
+            echo "| Trigger | ${{ github.event_name }} |"
+            echo "| Digest | ${DIGEST_OUT:-n/a} |"
+            echo ""
+            echo "### Tags"
+            echo ""
+            echo '```'
+            echo "$TAGS_OUT"
+            echo '```'
+            echo ""
+            echo "### Pull"
+            echo ""
+            echo '```bash'
+            echo "docker pull $IMAGE:latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
